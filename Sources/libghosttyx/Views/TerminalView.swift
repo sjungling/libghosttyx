@@ -77,13 +77,6 @@ open class TerminalView: NSView, @preconcurrency NSTextInputClient {
   /// When non-nil, we're inside a keyDown → interpretKeyEvents call.
   private var keyTextAccumulator: [String]?
 
-  /// Display link for driving rendering.
-  private var displayLink: CVDisplayLink?
-
-  /// Raw pointer to the retained WeakBox passed to CVDisplayLink.
-  /// Stored for teardown — released in deinit via Unmanaged.
-  private var displayLinkBoxPtr: UnsafeMutableRawPointer?
-
   // MARK: - Initialization
 
   public override init(frame frameRect: NSRect) {
@@ -110,14 +103,6 @@ open class TerminalView: NSView, @preconcurrency NSTextInputClient {
   }
 
   deinit {
-    // Capture locals before any writes so we don't touch main-actor
-    // state from the nonisolated deinit context.
-    if let link = displayLink {
-      CVDisplayLinkStop(link)
-    }
-    if let ptr = displayLinkBoxPtr {
-      Unmanaged<WeakBox<TerminalView>>.fromOpaque(ptr).release()
-    }
     NotificationCenter.default.removeObserver(self)
   }
 
@@ -136,14 +121,6 @@ open class TerminalView: NSView, @preconcurrency NSTextInputClient {
   /// Safe to call multiple times. After calling `close()`, the view
   /// cannot be restarted — create a new instance instead.
   public func close() {
-    if let link = displayLink {
-      CVDisplayLinkStop(link)
-      self.displayLink = nil
-    }
-    if let ptr = displayLinkBoxPtr {
-      Unmanaged<WeakBox<TerminalView>>.fromOpaque(ptr).release()
-      self.displayLinkBoxPtr = nil
-    }
     // Dropping the surface runs GhosttySurface.deinit which calls
     // ghostty_surface_free, releasing the PTY, renderer, and child
     // process group.
@@ -154,8 +131,8 @@ open class TerminalView: NSView, @preconcurrency NSTextInputClient {
   /// Pauses or resumes the terminal's Metal renderer.
   ///
   /// Pass `true` when the view is removed from the window (parked in a cache)
-  /// so the CVDisplayLink draw callbacks become no-ops. Pass `false` when the
-  /// view is re-attached to resume rendering.
+  /// so Ghostty stops drawing it. Pass `false` when the view is re-attached
+  /// to resume rendering.
   ///
   /// This is called automatically when the window's occlusion state changes.
   /// Call it explicitly when removing the view from the hierarchy without
@@ -164,25 +141,14 @@ open class TerminalView: NSView, @preconcurrency NSTextInputClient {
     surface?.setOcclusion(occluded)
   }
 
-  /// Stops the display link, pausing Metal rendering without destroying the surface.
-  ///
-  /// Call this when removing the view from the window hierarchy without intending
-  /// to tear it down (e.g. parking in a view cache to preserve scroll history).
-  /// The surface, PTY, and scroll buffer remain intact — only the 60 Hz render
-  /// loop is stopped. Call `resumeDisplayLink()` to restart rendering when the
-  /// view is re-attached.
+  @available(*, deprecated, message: "Use setOccluded(true)")
   public func pauseDisplayLink() {
-    guard let link = displayLink else { return }
-    CVDisplayLinkStop(link)
+    setOccluded(true)
   }
 
-  /// Restarts the display link after `pauseDisplayLink()`.
-  ///
-  /// Call this when re-inserting a previously-paused view into the window
-  /// hierarchy. No-op if the display link was never started or already running.
+  @available(*, deprecated, message: "Use setOccluded(false)")
   public func resumeDisplayLink() {
-    guard let link = displayLink else { return }
-    CVDisplayLinkStart(link)
+    setOccluded(false)
   }
 
   // MARK: - Starting the Terminal
@@ -224,35 +190,8 @@ open class TerminalView: NSView, @preconcurrency NSTextInputClient {
 
     updateColorScheme()
 
-    // Start display link to drive rendering. The ghostty renderer thread's
-    // async layer.contents updates aren't reliably composited by CA in a
-    // minimal AppKit app. A display link calling ghostty_surface_draw()
-    // synchronously renders and presents via the setSurfaceSync path.
-    startDisplayLink()
-  }
-
-  private func startDisplayLink() {
-    var link: CVDisplayLink?
-    CVDisplayLinkCreateWithActiveCGDisplays(&link)
-    guard let link = link else { return }
-
-    let box = WeakBox(self)
-    let ud = Unmanaged.passRetained(box).toOpaque()
-    self.displayLinkBoxPtr = ud
-    CVDisplayLinkSetOutputCallback(
-      link,
-      { (_, _, _, _, _, userInfo) -> CVReturn in
-        guard let userInfo = userInfo else { return kCVReturnSuccess }
-        let box = Unmanaged<WeakBox<TerminalView>>.fromOpaque(userInfo).takeUnretainedValue()
-        guard let view = box.value else { return kCVReturnSuccess }
-        DispatchQueue.main.async { [weak view] in
-          view?.surface?.draw()
-        }
-        return kCVReturnSuccess
-      }, ud)
-
-    self.displayLink = link
-    CVDisplayLinkStart(link)
+    // No display link here: Ghostty's render thread owns one and runs it
+    // only while the surface is visible and has something new to draw.
   }
 
   // MARK: - Public API
@@ -799,10 +738,9 @@ open class TerminalView: NSView, @preconcurrency NSTextInputClient {
       updateCursor(shape)
 
     case .render:
-      // Tell ghostty to execute its Metal rendering pipeline.
-      // The RENDER action means "I have new content" — we must call
-      // ghostty_surface_draw to actually render it to the Metal layer.
-      surface?.draw()
+      // Ghostty's render thread draws on its own; a forced draw here would
+      // defeat its skip of unchanged frames.
+      break
 
     case .colorChange(let kind, let r, let g, let b):
       delegate?.colorChanged(source: self, kind: Int(kind.rawValue), r: r, g: g, b: b)
@@ -917,12 +855,4 @@ open class TerminalView: NSView, @preconcurrency NSTextInputClient {
   @objc private func appearanceDidChange(_ notification: Notification) {
     updateDisplayID()
   }
-}
-
-/// A box holding a weak reference, used to safely pass object references
-/// through C callback pointers (e.g., CVDisplayLink) without preventing
-/// deallocation of the referenced object.
-private final class WeakBox<T: AnyObject>: @unchecked Sendable {
-  weak var value: T?
-  init(_ value: T) { self.value = value }
 }
